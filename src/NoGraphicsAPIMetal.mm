@@ -1246,6 +1246,14 @@ void* get_native_queue(Device* device, uint32 queue_index) noexcept
     return device->queues[queue_index].queue;
 }
 
+void* get_native_command_buffer(CommandBuffer* commands) noexcept
+{
+    assert(commands && commands->recording && !commands->render);
+    if (commands->barriers_pending) compute_encoder(commands);
+    end_compute(commands);
+    return native_commands(commands);
+}
+
 namespace
 {
 MTL4LibraryFunctionDescriptor* shader_function(Device* device, const ShaderStage& stage)

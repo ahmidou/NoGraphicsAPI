@@ -304,12 +304,14 @@ if(APPLE)
     add_test(NAME test_native_interop COMMAND test_native_interop)
     add_test(NAME test_native_interop_texture_residency COMMAND test_native_interop --texture-residency)
     add_test(NAME test_native_interop_same_queue COMMAND test_native_interop --same-queue)
+    add_test(NAME test_native_interop_same_command_buffer COMMAND test_native_interop --same-command-buffer)
     # Proves validation catches the foreign queue's missing residency, so the passing modes above are meaningful.
     add_test(NAME test_native_interop_no_residency COMMAND test_native_interop --no-residency)
-    set_tests_properties(test_native_interop test_native_interop_texture_residency test_native_interop_same_queue test_native_interop_no_residency
+    set_tests_properties(test_native_interop test_native_interop_texture_residency test_native_interop_same_queue
+        test_native_interop_same_command_buffer test_native_interop_no_residency
         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 ENVIRONMENT "MTL_DEBUG_LAYER=1;MTL_SHADER_VALIDATION=1;MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1")
     set_tests_properties(test_native_interop test_native_interop_texture_residency test_native_interop_same_queue
-        PROPERTIES FAIL_REGULAR_EXPRESSION "Invalid Metal usage")
+        test_native_interop_same_command_buffer PROPERTIES FAIL_REGULAR_EXPRESSION "Invalid Metal usage")
     set_tests_properties(test_native_interop_no_residency PROPERTIES PASS_REGULAR_EXPRESSION "Texture is not resident")
 
     add_executable(test_metal_backend metal_backend_test.cpp ${metal_heap_shader} ${metal_draw_shader})
