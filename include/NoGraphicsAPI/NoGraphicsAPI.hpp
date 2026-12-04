@@ -826,6 +826,12 @@ void copy_sampler_descriptors(const SamplerDescriptorHeap* source, uint32 source
 // on Metal, a consumer barrier (barrierAfterQueueStages:beforeStages:visibilityOptions:) in each encoder that consumes earlier queue work.
 // The device residency set is already on the queue. queue_index must be less than DeviceCaps::queue_count.
 [[nodiscard]] void* get_native_queue(Device* device, uint32 queue_index = 0) noexcept;
+// The command buffer being recorded, for a foreign encoder in the middle of it (an upscaler that encodes its own passes):
+// Metal id<MTL4CommandBuffer>, Vulkan VkCommandBuffer. Call it outside a render pass. It closes NoGraphicsAPI's open encoder and
+// records the barriers still pending. The foreign work orders itself after earlier work as on get_native_queue (on Metal, a consumer
+// barrier, or a fence the foreign encoder waits on); a barrier() after it orders NoGraphicsAPI's later commands after it.
+// Valid until the next NoGraphicsAPI call on commands.
+[[nodiscard]] void* get_native_command_buffer(CommandBuffer* commands) noexcept;
 
 [[nodiscard]] PSO* create_graphics_pso(Device* device, const GraphicsPSODesc& desc) noexcept;
 [[nodiscard]] PSO* create_mesh_pso(Device* device, const MeshPSODesc& desc) noexcept;

@@ -3397,6 +3397,13 @@ void* get_native_queue(Device* device, uint32 queue_index) noexcept
     return device->queues[queue_index].queue;
 }
 
+void* get_native_command_buffer(CommandBuffer* commands) noexcept
+{
+    assert(commands);
+    flush_barriers(commands);
+    return commands->command_buffer;
+}
+
 void write_texture_descriptor(TextureDescriptorHeap* heap, uint32 index, const Texture* texture, TextureDescriptorType type,
                               const TextureDescriptorDesc& desc) noexcept
 {

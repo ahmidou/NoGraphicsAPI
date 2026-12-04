@@ -4,6 +4,8 @@
 // foreign queue's own set (what imgui_impl_metal4 does for user textures), or nothing (--no-residency, which GPU shader validation rejects).
 // --same-queue submits the raw command buffer on NoGraphicsAPI's own queue (get_native_queue) instead: no event wait, and the device
 // residency set is already there; a consumer queue barrier in the raw encoder orders its reads after the clear, as barrier() would.
+// --same-command-buffer encodes the raw encoder inside NoGraphicsAPI's own command buffer (get_native_command_buffer), between the
+// clear and a second clear: the consumer barrier orders the reads after the first, barrier() after orders the second after the reads.
 #include <NoGraphicsAPI/NoGraphicsAPI.hpp>
 
 #import <Metal/Metal.h>
@@ -17,6 +19,7 @@ using namespace gpu;
 
 static const uint32 size = 16;
 static const ClearColor clear_color{ .x = 0.25f, .y = 0.5f, .z = 0.75f, .w = 1.0f };
+static const ClearColor second_clear_color{ .x = 1.0f, .y = 0.0f, .z = 0.0f, .w = 1.0f };
 
 static const char* kernel_source = R"(
 #include <metal_stdlib>
@@ -39,7 +42,8 @@ int main(int argc, char** argv)
 {
     const bool texture_residency = argc > 1 && strcmp(argv[1], "--texture-residency") == 0;
     const bool no_residency = argc > 1 && strcmp(argv[1], "--no-residency") == 0;
-    const bool same_queue = argc > 1 && strcmp(argv[1], "--same-queue") == 0;
+    const bool same_command_buffer = argc > 1 && strcmp(argv[1], "--same-command-buffer") == 0;
+    const bool same_queue = same_command_buffer || (argc > 1 && strcmp(argv[1], "--same-queue") == 0);
     const DeviceInit init = create_device({});
     if (init.error == Error::unsupported)
     {
@@ -84,20 +88,23 @@ int main(int argc, char** argv)
                    "the native queue is the device's MTL4CommandQueue") && passed;
 
     // Clear on NoGraphicsAPI's queue and signal 2 without a CPU wait: only the foreign queue's GPU-side wait (or, on the same queue,
-    // the consumer barrier) orders the read.
+    // the consumer barrier, or in the same command buffer, barrier()) orders the read.
     reset_command_pool(pool);
     commands = begin_commands(pool);
     const ColorAttachment color{ .render_view = view, .load = LoadOp::clear, .clear = clear_color };
     begin_render_pass(commands, { .colors = { color } });
     end_render_pass(commands);
-    end_commands(commands);
-    submit(device, { .commands = { commands }, .completion = { .semaphore = timeline, .value = 2 } });
+    if (!same_command_buffer)
+    {
+        end_commands(commands);
+        submit(device, { .commands = { commands }, .completion = { .semaphore = timeline, .value = 2 } });
+    }
 
     id<MTLDevice> mtl_device = native_texture.device;
     NSError* error = nil;
     id<MTL4CommandQueue> queue = same_queue ? native_queue : [mtl_device newMTL4CommandQueue];
     id<MTL4CommandAllocator> allocator = [mtl_device newCommandAllocator];
-    id<MTL4CommandBuffer> command_buffer = [mtl_device newCommandBuffer];
+    id<MTL4CommandBuffer> command_buffer = same_command_buffer ? nil : [mtl_device newCommandBuffer];
     id<MTLBuffer> readback = [mtl_device newBufferWithLength:size * size * (sizeof(float) * 4 + 4) options:MTLResourceStorageModeShared];
     id<MTLResidencySet> residency = [mtl_device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
     id<MTLLibrary> library = [mtl_device newLibraryWithSource:@(kernel_source) options:nil error:&error];
@@ -112,7 +119,7 @@ int main(int argc, char** argv)
     table_desc.maxBufferBindCount = 1;
     table_desc.maxTextureBindCount = 1;
     id<MTL4ArgumentTable> table = [mtl_device newArgumentTableWithDescriptor:table_desc error:&error];
-    if (!queue || !allocator || !command_buffer || !readback || !residency || !pipeline || !table)
+    if (!queue || !allocator || (!command_buffer && !same_command_buffer) || !readback || !residency || !pipeline || !table)
     {
         fprintf(stderr, "native interop test setup failed: %s\n", error ? error.localizedDescription.UTF8String : "");
         return 1;
@@ -126,7 +133,13 @@ int main(int argc, char** argv)
     if (add_native_residency)
         [queue addResidencySet:native_residency];
 
-    [command_buffer beginCommandBufferWithAllocator:allocator];
+    if (same_command_buffer)
+    {
+        command_buffer = (__bridge id<MTL4CommandBuffer>)get_native_command_buffer(commands);
+        passed = check([command_buffer conformsToProtocol:@protocol(MTL4CommandBuffer)], "the native command buffer is an MTL4CommandBuffer") && passed;
+    }
+    else
+        [command_buffer beginCommandBufferWithAllocator:allocator];
     id<MTL4ComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
     // The stages NoGraphicsAPI writes textures in (render passes, dispatches, copies) before this encoder's reads, caches flushed: what
     // barrier(color_output | compute | transfer -> compute | transfer) records. Queue barriers reach earlier command buffers on the queue.
@@ -149,21 +162,35 @@ int main(int argc, char** argv)
       destinationBytesPerRow:size * 4
     destinationBytesPerImage:size * size * 4];
     [encoder endEncoding];
-    [command_buffer endCommandBuffer];
-    if (!same_queue)
-        [queue waitForEvent:native_event value:2];
-    __unsafe_unretained id<MTL4CommandBuffer> batch[1]{ command_buffer };
-    // The API validation layer alone misses a missing residency (the texture happens to be resident through NoGraphicsAPI's queue).
-    // GPU shader validation catches it but only zeroes the read; MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 prints the report.
-    MTL4CommitOptions* options = [MTL4CommitOptions new];
     __block NSError* gpu_error = nil;
-    dispatch_semaphore_t completed = dispatch_semaphore_create(0);
-    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-        gpu_error = feedback.error;
-        dispatch_semaphore_signal(completed);
-    }];
-    [queue commit:batch count:1 options:options];
-    dispatch_semaphore_wait(completed, DISPATCH_TIME_FOREVER);
+    if (same_command_buffer)
+    {
+        // A second clear after the reads: without the barrier it may overwrite the texture before they run.
+        barrier(commands, Stage::compute | Stage::transfer, Access::shader_read | Access::transfer_read, Stage::color_output, Access::color_write);
+        const ColorAttachment second{ .render_view = view, .load = LoadOp::clear, .clear = second_clear_color };
+        begin_render_pass(commands, { .colors = { second } });
+        end_render_pass(commands);
+        end_commands(commands);
+        submit(device, { .commands = { commands }, .completion = { .semaphore = timeline, .value = 2 } });
+        wait_timeline({ .semaphore = timeline, .value = 2 });
+    }
+    else
+    {
+        [command_buffer endCommandBuffer];
+        if (!same_queue)
+            [queue waitForEvent:native_event value:2];
+        __unsafe_unretained id<MTL4CommandBuffer> batch[1]{ command_buffer };
+        // The API validation layer alone misses a missing residency (the texture happens to be resident through NoGraphicsAPI's queue).
+        // GPU shader validation catches it but only zeroes the read; MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 prints the report.
+        MTL4CommitOptions* options = [MTL4CommitOptions new];
+        dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+        [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+            gpu_error = feedback.error;
+            dispatch_semaphore_signal(completed);
+        }];
+        [queue commit:batch count:1 options:options];
+        dispatch_semaphore_wait(completed, DISPATCH_TIME_FOREVER);
+    }
 
     const float* sampled = static_cast<const float*>(readback.contents);
     const uint8* copied = static_cast<const uint8*>(readback.contents) + size * size * sizeof(float) * 4;
